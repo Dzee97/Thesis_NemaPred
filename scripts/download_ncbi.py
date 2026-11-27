@@ -125,10 +125,8 @@ def main():
 
     Entrez.email = "your.email@example.com"
 
-    df_trait_genera = pd.read_csv(
-        "data/processed/Trait_data.csv", usecols=["worms_order", "worms_genus"]
-    )
-    search_taxa = df_trait_genera.worms_order.unique()
+    df_trait_genera = pd.read_csv("data/processed/Trait_data.csv")
+    search_taxa = df_trait_genera.worms_class.unique()
     trait_genera = df_trait_genera.worms_genus.unique()
     all_records = []
 

@@ -75,7 +75,7 @@ rule align_coi_references:
         input_fragment_fasta = PROCESSED_DATA_DIR / "NCBI_COI_prot_fragment.fasta"
     output:
         output_template_fasta = PROCESSED_DATA_DIR / "NCBI_COI_prot_template_aligned.fasta",
-        output_all_fasta = PROCESSED_DATA_DIR / "NCBI_COI_prot_all_aligned.fasta"
+        output_all_fasta = PROCESSED_DATA_DIR / "NCBI_COI_prot_aligned.fasta"
     shell:
         """
         mafft --localpair --maxiterate 1000 --preservecase {input.input_template_fasta} > {output.output_template_fasta}
@@ -106,7 +106,7 @@ rule build_coi_blast_db:
     params:
         prefix=PROCESSED_DATA_DIR / "NCBI_COI_blastdb"
     output:
-        output_fasta = PROCESSED_DATA_DIR / "NCBI_COI_prot_all.fasta",
+        output_fasta = PROCESSED_DATA_DIR / "NCBI_COI_prot.fasta",
         output_pdb = PROCESSED_DATA_DIR / "NCBI_COI_blastdb.pdb",
         output_phr = PROCESSED_DATA_DIR / "NCBI_COI_blastdb.phr",
         output_pin = PROCESSED_DATA_DIR / "NCBI_COI_blastdb.pin",
@@ -168,12 +168,18 @@ rule translate_coi_otus:
 
 rule align_coi_otus:
     input:
-        input_ref_fasta = PROCESSED_DATA_DIR / "NCBI_COI_prot_all_aligned.fasta",
+        input_ref_fasta = PROCESSED_DATA_DIR / "NCBI_COI_prot_aligned.fasta",
         input_otu_fasta = PROCESSED_DATA_DIR / "OTUs_COI_prot.fasta",
     output:
-        output_fasta = PROCESSED_DATA_DIR / "NCBI_COI_with_OTUs_prot_aligned.fasta"
+        output_fasta = PROCESSED_DATA_DIR / "OTUs_prot_aligned.fasta"
     shell:
-        "mafft --6merpair --addfragments {input.input_otu_fasta} --preservecase {input.input_ref_fasta} > {output.output_fasta}"
+        """
+        mafft --6merpair --addfragments {input.input_otu_fasta} --preservecase {input.input_ref_fasta} > all.fasta
+        seqkit seq -n -i {input.input_otu_fasta} > otu_ids.txt
+        seqkit grep -f otu_ids.txt all.fasta > {output.output_fasta}
+        seqkit grep -v -f otu_ids.txt all.fasta > {input.input_ref_fasta}
+        rm all.fasta otu_ids.txt
+        """
 
 rule create_outgroup_fasta:
     input:
@@ -190,7 +196,8 @@ rule process_alignments:
         input_18s_otu_fasta = PROCESSED_DATA_DIR / "OTUs_18S_aligned.fasta",
         input_18s_outgroup_fasta = PROCESSED_DATA_DIR /  "Outgroup_18S.fasta",
         input_28s_ref_fasta = PROCESSED_DATA_DIR / "NCBI_28S_aligned.fasta",
-        input_coi_ref_and_otu_prot_fasta = PROCESSED_DATA_DIR / "NCBI_COI_with_OTUs_prot_aligned.fasta",
+        input_coi_ref_prot_fasta = PROCESSED_DATA_DIR / "NCBI_COI_prot_aligned.fasta",
+        input_coi_otu_prot_fasta = PROCESSED_DATA_DIR / "OTUs_prot_aligned.fasta",
         input_coi_ref_trimmed_fasta = PROCESSED_DATA_DIR / "NCBI_COI_trimmed.fasta",
         input_coi_otu_trimmed_fasta = PROCESSED_DATA_DIR / "OTUs_COI_trimmed.fasta"
     params:
@@ -198,7 +205,8 @@ rule process_alignments:
         min_summed_gainratio = 100,
         partition_model = "DNA"
     output:
-        output_fasta = PROCESSED_DATA_DIR / "Filtered_alignment.fasta",
+        output_fasta_all = PROCESSED_DATA_DIR / "Filtered_alignment.fasta",
+        output_fasta_18s = PROCESSED_DATA_DIR / "Filtered_alignment_18S.fasta",
         output_metadata = PROCESSED_DATA_DIR / "Filtered_metadata.csv",
         output_partition = PROCESSED_DATA_DIR / "Filtered_alignment.partition",
         output_outgroup = PROCESSED_DATA_DIR / "Filtered_alignment.outgroup"
@@ -217,31 +225,36 @@ rule select_partition_model:
     shell:
         """
         mkdir -p {params.modeltest_dir}
-        modeltest-ng -i {input.input_fasta} -q {input.input_partition} -o {params.prefix} -r {SEED} -p 4
+        modeltest-ng -i {input.input_fasta} -q {input.input_partition} -o {params.prefix} -r {SEED} -p 8
         """
 
 rule create_tree:
     input:
-        input_fasta = PROCESSED_DATA_DIR / "Filtered_alignment.fasta",
+        input_fasta_all = PROCESSED_DATA_DIR / "Filtered_alignment.fasta",
+        input_fasta_18s = PROCESSED_DATA_DIR / "Filtered_alignment_18S.fasta",
         input_bic_partition = MODELTEST_DATA_DIR / "Modeltest.part.bic",
         input_outgroup = PROCESSED_DATA_DIR / "Filtered_alignment.outgroup"
     params:
         raxml_dir = RAXML_DATA_DIR,
-        prefix = RAXML_DATA_DIR  / "Tree",
-        pars_trees = 100,
-        rand_trees = 100,
+        prefix_all = RAXML_DATA_DIR  / "Tree_all",
+        prefix_18s = RAXML_DATA_DIR / "Tree_18S",
+        pars_trees = 20,
+        rand_trees = 20,
         bs_trees = 1000
     output:
-        out_best_tree = RAXML_DATA_DIR / "Tree.raxml.bestTree"
+        out_best_tree_all = RAXML_DATA_DIR / "Tree_all.raxml.bestTree",
+        out_best_tree_18s = RAXML_DATA_DIR / "Tree_18S.raxml.bestTree"
     shell:
         """
         mkdir -p {params.raxml_dir}
-        raxml-ng --all --msa {input.input_fasta} --model {input.input_bic_partition} --prefix {params.prefix} --seed {SEED} --tree pars{{{params.pars_trees}}},rand{{{params.rand_trees}}} --outgroup $(cat {input.input_outgroup}) --bs-trees {params.bs_trees}
+        head -n 1 {input.input_bic_partition} > {input.input_bic_partition}.18S
+        raxml-ng --all --msa {input.input_fasta_all} --model {input.input_bic_partition} --prefix {params.prefix_all} --seed {SEED} --tree pars{{{params.pars_trees}}},rand{{{params.rand_trees}}} --outgroup $(cat {input.input_outgroup}) --bs-trees {params.bs_trees}
+        raxml-ng --all --msa {input.input_fasta_18s} --model {input.input_bic_partition}.18S --prefix {params.prefix_18s} --seed {SEED} --tree pars{{{params.pars_trees}}},rand{{{params.rand_trees}}} --outgroup $(cat {input.input_outgroup}) --bs-trees {params.bs_trees}
         """
 
 rule run_pem_prototype:
     input:
-        input_tree = RAXML_DATA_DIR / "Tree.raxml.bestTree",
+        input_tree = RAXML_DATA_DIR / "Tree_all.raxml.bestTree",
         input_trait_data = PROCESSED_DATA_DIR / "Trait_data.csv"
     params:
         trait_column = "trophic_group",
