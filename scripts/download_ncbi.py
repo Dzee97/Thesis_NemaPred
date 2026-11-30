@@ -22,7 +22,7 @@ class Config:
 
 
 def process_entrez_record(
-    seq_record, query_gene, worms_cache, target_seq_type, trait_genera
+    seq_record, query_gene, worms_cache, target_seq_type, trait_genera, trait_families
 ) -> dict | None:
     ncbi_species: str | None = seq_record.annotations.get("organism", None)
     if ncbi_species is None or not seq_record.seq.defined:
@@ -116,6 +116,7 @@ def process_entrez_record(
         "length": len(seq),
         "translation": translation,
         "trait_genus": worms_record["genus"] in trait_genera,
+        "trait_family": worms_record["family"] in trait_families,
     }
 
 
@@ -125,9 +126,10 @@ def main():
 
     Entrez.email = "your.email@example.com"
 
-    df_trait_genera = pd.read_csv("data/processed/Trait_data.csv")
-    search_taxa = df_trait_genera.worms_class.unique()
-    trait_genera = df_trait_genera.worms_genus.unique()
+    df_trait = pd.read_csv(cfg.input_trait_data)
+    search_taxa = df_trait.worms_class.unique()
+    trait_genera = df_trait.worms_genus.unique()
+    trait_families = df_trait.worms_family.unique()
     all_records = []
 
     worms_cache = load_cache(cfg.worms_cache, "WoRMS")
@@ -219,7 +221,7 @@ def main():
                     for id, seq_record in zip(fetch_id_list, SeqIO.parse(fetch_handle, "genbank")):
                         entrez_cache[id] = seq_record
                         processed_record = process_entrez_record(
-                            seq_record, gene, worms_cache, seq_type, trait_genera
+                            seq_record, gene, worms_cache, seq_type, trait_genera, trait_families
                         )
                         if processed_record is not None:
                             all_records.append(processed_record)
@@ -229,7 +231,7 @@ def main():
 
                 for seq_record in cached_records:
                     processed_record = process_entrez_record(
-                        seq_record, gene, worms_cache, seq_type, trait_genera
+                        seq_record, gene, worms_cache, seq_type, trait_genera, trait_families
                     )
                     if processed_record is not None:
                         all_records.append(processed_record)

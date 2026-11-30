@@ -182,7 +182,7 @@ def main() -> None:
             param_distributions=param_distributions,
             n_trials=n_iter,
             cv=cv,
-            scoring="neg_log_loss",
+            scoring="accuracy",
             n_jobs=-1,
             random_state=cfg.seed,
             refit=True,

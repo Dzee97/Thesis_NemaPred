@@ -201,15 +201,26 @@ rule process_alignments:
         input_coi_ref_trimmed_fasta = PROCESSED_DATA_DIR / "NCBI_COI_trimmed.fasta",
         input_coi_otu_trimmed_fasta = PROCESSED_DATA_DIR / "OTUs_COI_trimmed.fasta"
     params:
-        overlap_gainratio_frac = 0.8,
-        min_summed_gainratio = 100,
-        partition_model = "DNA"
+        clustering_dist = 0.01,
+        entropy_pseudocount = 0.05,
+        entropy_min_seqs = 3,
+        entropy_min_genera = 5,
+        min_otu_info_fraction = 0.6,
+        dist_outlier_min = 0.9,
+        dist_outlier_margin = 0.5,
+        family_outlier_margin = 0.5,
+        genus_outlier_margin = 0.5,
+        rep_score_ref_weight = 1.0,
+        rep_score_otu_weight = 0.5,
+        rep_score_sil_weight = 0.5
     output:
         output_fasta_all = PROCESSED_DATA_DIR / "Filtered_alignment.fasta",
         output_fasta_18s = PROCESSED_DATA_DIR / "Filtered_alignment_18S.fasta",
-        output_metadata = PROCESSED_DATA_DIR / "Filtered_metadata.csv",
+        output_metadata_all = PROCESSED_DATA_DIR / "Filtered_metadata_all.csv",
+        output_metadata_rep = PROCESSED_DATA_DIR / "Filtered_metadata_rep.csv",
         output_partition = PROCESSED_DATA_DIR / "Filtered_alignment.partition",
-        output_outgroup = PROCESSED_DATA_DIR / "Filtered_alignment.outgroup"
+        output_outgroup = PROCESSED_DATA_DIR / "Filtered_alignment.outgroup",
+        output_querydir = directory(PROCESSED_DATA_DIR / "placement_queries")
     script:
         "scripts/process_alignments2.py"
 
@@ -240,7 +251,7 @@ rule create_tree:
         prefix_18s = RAXML_DATA_DIR / "Tree_18S",
         pars_trees = 20,
         rand_trees = 20,
-        bs_trees = 1000
+        bs_trees = 1
     output:
         out_best_tree_all = RAXML_DATA_DIR / "Tree_all.raxml.bestTree",
         out_best_tree_18s = RAXML_DATA_DIR / "Tree_18S.raxml.bestTree"

@@ -15,22 +15,43 @@ from tqdm import tqdm
 @dataclass
 class Config:
     input_metadata: Path
+
     input_18s_ref_fasta: Path
     input_18s_otu_fasta: Path
     input_18s_outgroup_fasta: Path
+
     input_28s_ref_fasta: Path
+
     input_coi_ref_prot_fasta: Path
     input_coi_otu_prot_fasta: Path
     input_coi_ref_trimmed_fasta: Path
     input_coi_otu_trimmed_fasta: Path
-    overlap_gainratio_frac: float
-    min_summed_gainratio: float
-    partition_model: str
+
+    clustering_dist: float
+
+    entropy_pseudocount: float
+    entropy_min_seqs: int
+    entropy_min_genera: int
+
+    min_otu_info_fraction: float
+
+    dist_outlier_min: float
+    dist_outlier_margin: float
+
+    family_outlier_margin: float
+    genus_outlier_margin: float
+
+    rep_score_ref_weight: float
+    rep_score_otu_weight: float
+    rep_score_sil_weight: float
+
     output_fasta_all: Path
     output_fasta_18s: Path
-    output_metadata: Path
+    output_metadata_all: Path
+    output_metadata_rep: Path
     output_partition: Path
     output_outgroup: Path
+    output_querydir: Path
 
 
 def plot_coverage(
@@ -348,6 +369,7 @@ def main() -> None:
             "worms_name",
             "worms_rank",
             "trait_genus",
+            "trait_family",
             "voucher_norm",
         ],
         columns="query_gene",
@@ -403,8 +425,8 @@ def main() -> None:
     genus_col = pivot_df.worms_genus.to_numpy()
     genus_start_idx = np.flatnonzero(genus_col[:-1] != genus_col[1:]) + 1
 
-    # Greedy prefer longest p-distance clustering (99%)
-    print("Genus Greedy Proportion Distance Clustering (99%)...")
+    # Greedy prefer longest p-distance clustering
+    print("Genus Greedy Proportion Distance Clustering...")
     keep = np.ones(len(pivot_df), dtype=bool)
     for msa_genus, nondegen_genus, keep_genus in tqdm(
         zip(
@@ -420,10 +442,14 @@ def main() -> None:
 
             shared_nondegen = nondegen_genus[i] & nondegen_genus[i + 1 :]
             mismatches = (msa_genus[i] != msa_genus[i + 1 :]) & shared_nondegen
-            with np.errstate(invalid="ignore"):
-                p_dist = np.sum(mismatches, axis=1) / np.sum(shared_nondegen, axis=1)
 
-            keep_genus[i + 1 :] &= np.isnan(p_dist) | (p_dist > 0.01)
+            num = np.sum(mismatches, axis=1)
+            den = np.sum(shared_nondegen, axis=1)
+
+            with np.errstate(invalid="ignore"):
+                p_dist = np.where(den > 0, num / den, np.nan)
+
+            keep_genus[i + 1 :] &= np.isnan(p_dist) | (p_dist > cfg.clustering_dist)
 
     # Filter out redundant sequences
     pivot_df = pivot_df[keep].reset_index(drop=True)
@@ -439,10 +465,10 @@ def main() -> None:
     genus_entropy = np.full((genus_start_idx.shape[0] + 1, msa_joined.shape[1]), np.nan)
 
     # Pseudocount parameter for Laplace smoothing
-    alpha = 0.05
+    alpha = cfg.entropy_pseudocount
 
     # Minimum number of sequences covering a column in a genus
-    min_seqs = 3
+    min_seqs = cfg.entropy_min_seqs
 
     # Loop over genera, calculate their nucleotide probabilities and entropies
     print("\nCalculating Genus Site Probabilities + Entropy...")
@@ -468,7 +494,7 @@ def main() -> None:
     genus_entropy_std = np.full(msa_joined.shape[1], np.nan)
 
     # Minimum number of genera covering a column for infogain calculation
-    min_genera = 5
+    min_genera = cfg.entropy_min_genera
 
     # Calculate the global entropy, genus infogain and genus entropy standard deviation
     print("\nCalculating Global Entropy, Genus Infogain and Genus Gainratio...")
@@ -541,96 +567,104 @@ def main() -> None:
     pivot_df["otu_18s_info_fraction"] = np.sum(msa_info * coverage_otu_18s, axis=1) / otu_18s_info
     pivot_df["otu_coi_info_fraction"] = np.sum(msa_info * coverage_otu_coi, axis=1) / otu_coi_info
 
-    # Genus representative records should have high mean overlap and a mininum summed gainratio
+    # Genus representative records should have high information overlap with the 18S OTU region
     high_otu_18s_info = pivot_df.otu_18s_info_fraction > 0.6
     pivot_df = pivot_df[high_otu_18s_info].reset_index(drop=True)
     msa_joined = msa_joined[high_otu_18s_info]
     nondegen_mask = nondegen_mask[high_otu_18s_info]
 
-    # Find family outliers
-    print("\nFiltering Family Proportion Distance Outliers...")
-    genus_col = pivot_df.worms_genus.to_numpy()
-    family_col = pivot_df.worms_family.to_numpy()
+    # Caluclate p-distance on the 18S OTU region between all surviving references
+    print("\nCalculating 18S OTU Region Pairwise Proportion Distance...")
+    n_seq = msa_joined.shape[0]
+    p_dist = np.zeros((n_seq, n_seq))
 
-    p_dist = np.zeros((len(pivot_df), len(pivot_df)))
-    for i in tqdm(range(msa_joined.shape[0])):
+    weighted_mask = nondegen_mask * coverage_otu_18s
+    denom_full = weighted_mask @ nondegen_mask.T
+
+    for i in tqdm(range(n_seq - 1)):
         shared_nondegen = nondegen_mask[i] & nondegen_mask[i + 1 :]
         mismatches = (msa_joined[i] != msa_joined[i + 1 :]) & shared_nondegen
+
+        num = np.sum(mismatches * coverage_otu_18s, axis=1)
+        den = denom_full[i, i + 1 :]
+
         with np.errstate(invalid="ignore"):
-            p_dist[i, i + 1 :] = np.sum(mismatches * coverage_otu_18s, axis=1) / np.sum(
-                shared_nondegen * coverage_otu_18s, axis=1
-            )
+            p_dist[i, i + 1 :] = np.where(den > 0, num / den, np.nan)
 
     p_dist += p_dist.T
 
+    # Calculate z scores for the median distance to all references, and mark outliers
     pivot_df["dist_zscore"] = np.asarray(zscore(np.median(p_dist, axis=0)))
     genus_dist_median = pivot_df.groupby("worms_genus").dist_zscore.transform("median")
-    pivot_df["dist_outlier"] = (genus_dist_median > 1) | (
-        pivot_df.dist_zscore > (genus_dist_median + 0.5)
+    pivot_df["dist_outlier"] = (genus_dist_median > cfg.dist_outlier_min) | (
+        pivot_df.dist_zscore > (genus_dist_median + cfg.dist_outlier_margin)
     )
 
-    genus_size = (
-        pivot_df.groupby(["worms_genus", "dist_outlier"]).worms_genus.transform("size").to_numpy()
-    )
+    # Calculate silhouette scores at the family level, and mark outliers
     family_size = (
         pivot_df.groupby(["worms_family", "dist_outlier"]).worms_family.transform("size").to_numpy()
     )
-
-    genus_sil_mask = ~pivot_df.dist_outlier.to_numpy() & (genus_size > 2)
-    pivot_df.loc[genus_sil_mask, "sil_genus"] = np.asarray(
+    family_mask = (family_size > 2) & ~pivot_df.dist_outlier.to_numpy()
+    family_col = pivot_df[family_mask].worms_family.to_numpy()
+    pivot_df.loc[family_mask, "sil_family"] = np.asarray(
         silhouette_samples(
-            p_dist[np.ix_(genus_sil_mask, genus_sil_mask)],
-            genus_col[genus_sil_mask],
+            p_dist[np.ix_(family_mask, family_mask)],
+            family_col,
             metric="precomputed",
         )
     )
-
-    family_sil_mask = ~pivot_df.dist_outlier.to_numpy() & (family_size > 2)
-    pivot_df.loc[family_sil_mask, "sil_family"] = np.asarray(
-        silhouette_samples(
-            p_dist[np.ix_(family_sil_mask, family_sil_mask)],
-            family_col[family_sil_mask],
-            metric="precomputed",
-        )
-    )
-
-    # Keep only trait genera
-    # trait_genus = pivot_df.trait_genus.to_numpy()
-    # pivot_df = pivot_df[trait_genus].reset_index(drop=True)
-    # msa_joined = msa_joined[trait_genus]
-
     pivot_df["family_outlier"] = (
-        pivot_df.sil_family < pivot_df.groupby("worms_genus").sil_family.transform("median") - 0.2
+        pivot_df.sil_family
+        < pivot_df.groupby("worms_genus").sil_family.transform("median") - cfg.family_outlier_margin
     )
 
+    # Calculate silhouette scores at the genus level, and mark outliers
+    genus_size = (
+        pivot_df.groupby(["worms_genus", "dist_outlier", "family_outlier"])
+        .worms_genus.transform("size")
+        .to_numpy()
+    )
+    genus_mask = (
+        ~pivot_df.dist_outlier.to_numpy() & ~pivot_df.family_outlier.to_numpy() & (genus_size > 2)
+    )
+    genus_col = pivot_df[genus_mask].worms_genus.to_numpy()
+    pivot_df.loc[genus_mask, "sil_genus"] = np.asarray(
+        silhouette_samples(
+            p_dist[np.ix_(genus_mask, genus_mask)],
+            genus_col,
+            metric="precomputed",
+        )
+    )
+    pivot_df["genus_outlier"] = (
+        pivot_df.sil_genus
+        < pivot_df.groupby("worms_genus").sil_genus.transform("median") - cfg.genus_outlier_margin
+    )
+    pivot_df["outlier"] = pivot_df.dist_outlier | pivot_df.family_outlier | pivot_df.genus_outlier
+
+    # Aggregate a weighted representative score based on info coverage and genus/family silhouette
     pivot_df["rep_score"] = (
-        pivot_df.ref_info_fraction
-        + pivot_df.otu_18s_info_fraction
-        + pivot_df.sil_genus.fillna(pivot_df.sil_family).fillna(0)
-        - pivot_df.dist_zscore
+        (pivot_df.ref_info_fraction * cfg.rep_score_ref_weight)
+        + (pivot_df.otu_18s_info_fraction * cfg.rep_score_otu_weight)
+        + (pivot_df.sil_genus.fillna(pivot_df.sil_family).fillna(0) * cfg.rep_score_sil_weight)
     )
-
     pivot_df.loc[
-        pivot_df.dist_outlier
-        | pivot_df.family_outlier
-        | (~pivot_df.trait_genus & (genus_size <= 2)),
+        pivot_df.outlier | ~pivot_df.trait_family | (~pivot_df.trait_genus & (genus_size < 3)),
         "rep_score",
     ] = np.nan
 
+    # Choose a single representative sequence per genus
     pivot_df["genus_rep"] = pivot_df.index == pivot_df.groupby("worms_genus").rep_score.transform(
         "idxmax"
     )
 
     # Save genus representatives metadata
-    pivot_df.to_csv(cfg.output_metadata, index=False)
-
-    # Report number of surviving genera
-    print(f"\nNum Trait Genera: {pivot_df.worms_genus.nunique()}")
+    pivot_df.to_csv(cfg.output_metadata_all, index=False)
 
     # Save genus representatives alignment
     rep_df = pivot_df[pivot_df.genus_rep]
+    rep_df.to_csv(cfg.output_metadata_rep, index=False)
     msa_rep = msa_joined[rep_df.index.to_numpy()]
-    rep_seq_records = [skbio.DNA(row) for row in msa_joined[rep_df.index.to_numpy()]]
+    rep_seq_records = [skbio.DNA(row) for row in msa_rep]
 
     msa_out = np.full((msa_out_18s.shape[0], msa_rep.shape[1]), ord("-"), dtype=np.uint8)
     msa_out[:, : gene_start_idx[0]] = msa_out_18s
@@ -652,18 +686,33 @@ def main() -> None:
 
     # Save alignment partition file for RAxML-NG
     with open(cfg.output_partition, "w") as f:
-        f.write(f"{cfg.partition_model}, 18S = {1}-{gene_start_idx[0]}\n")
-        f.write(f"{cfg.partition_model}, 28S = {gene_start_idx[0] + 1}-{gene_start_idx[1]}\n")
+        f.write(f"DNA, 18S = {1}-{gene_start_idx[0]}\n")
+        f.write(f"DNA, 28S = {gene_start_idx[0] + 1}-{gene_start_idx[1]}\n")
         f.write(
-            f"{cfg.partition_model}, COI_12 = {gene_start_idx[1] + 1}-{msa_joined.shape[1]}\\3, {gene_start_idx[1] + 2}-{msa_joined.shape[1]}\\3\n"
+            f"DNA, COI_12 = {gene_start_idx[1] + 1}-{msa_joined.shape[1]}\\3, {gene_start_idx[1] + 2}-{msa_joined.shape[1]}\\3\n"
         )
-        f.write(
-            f"{cfg.partition_model}, COI_3 = {gene_start_idx[1] + 3}-{msa_joined.shape[1]}\\3\n"
-        )
+        f.write(f"DNA, COI_3 = {gene_start_idx[1] + 3}-{msa_joined.shape[1]}\\3\n")
 
     # Save outgroup names
     with open(cfg.output_outgroup, "w") as f:
         f.write(",".join(msa_ids_out_18s))
+
+    # Save similated OTU queries for non outlier references
+    querydir = Path(cfg.output_querydir)
+    querydir.mkdir(exist_ok=True)
+
+    for genus in rep_df[rep_df.trait_genus].worms_genus.unique():
+        genus_df = pivot_df[(pivot_df.worms_genus == genus) & ~pivot_df.outlier]
+        msa_genus = msa_joined[genus_df.index.to_numpy()].copy()
+        msa_genus[:, coverage_otu_18s == 0] = ord("-")
+        genus_seq_records = [skbio.DNA(row) for row in msa_genus]
+
+        with open(querydir / f"{genus}.fasta", "w") as f:
+            f.writelines(f">{name}\n{seq}\n" for name, seq in zip(genus_df.name, genus_seq_records))
+
+    # Report number of surviving genera
+    print(f"\nNum Surviving Genera: {rep_df.worms_genus.nunique()}")
+    print(f"Of Which Trait Genera: {rep_df[rep_df.trait_genus].worms_genus.nunique()}")
 
 
 if __name__ == "__main__":
