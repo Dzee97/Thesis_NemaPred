@@ -140,9 +140,9 @@ def main() -> None:
     cv = RepeatedStratifiedKFold(n_splits=cfg.k_folds, n_repeats=cfg.repeats, random_state=cfg.seed)
 
     param_distributions = {
-        "pem__steepness": FloatDistribution(0.0, 1.0),
+        "pem__steepness": FloatDistribution(0.0, 0.9),
         "clf__C": FloatDistribution(1e-4, 1e4, log=True),
-        "clf__l1_ratio": FloatDistribution(0.0, 1.0),
+        "clf__l1_ratio": FloatDistribution(0.3, 0.7),
     }
 
     n_iter = max(cfg.sweep_points, 60)

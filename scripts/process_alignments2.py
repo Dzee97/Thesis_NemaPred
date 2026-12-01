@@ -604,7 +604,7 @@ def main() -> None:
     family_size = (
         pivot_df.groupby(["worms_family", "dist_outlier"]).worms_family.transform("size").to_numpy()
     )
-    family_mask = (family_size > 2) & ~pivot_df.dist_outlier.to_numpy()
+    family_mask = ~pivot_df.dist_outlier.to_numpy() & (family_size > 2)
     family_col = pivot_df[family_mask].worms_family.to_numpy()
     pivot_df.loc[family_mask, "sil_family"] = np.asarray(
         silhouette_samples(
@@ -635,11 +635,14 @@ def main() -> None:
             metric="precomputed",
         )
     )
-    pivot_df["genus_outlier"] = (
-        pivot_df.sil_genus
-        < pivot_df.groupby("worms_genus").sil_genus.transform("median") - cfg.genus_outlier_margin
+    # pivot_df["genus_outlier"] = (
+    #    pivot_df.sil_genus
+    #    < pivot_df.groupby("worms_genus").sil_genus.transform("median") - cfg.genus_outlier_margin
+    # )
+    pivot_df["outlier"] = (
+        pivot_df.dist_outlier | pivot_df.family_outlier
+        #| pivot_df.genus_outlier
     )
-    pivot_df["outlier"] = pivot_df.dist_outlier | pivot_df.family_outlier | pivot_df.genus_outlier
 
     # Aggregate a weighted representative score based on info coverage and genus/family silhouette
     pivot_df["rep_score"] = (
