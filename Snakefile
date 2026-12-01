@@ -249,8 +249,8 @@ rule create_tree:
         raxml_dir = RAXML_DATA_DIR,
         prefix_all = RAXML_DATA_DIR  / "Tree_all",
         prefix_18s = RAXML_DATA_DIR / "Tree_18S",
-        pars_trees = 20,
-        rand_trees = 20,
+        pars_trees = 250,
+        rand_trees = 250,
         bs_trees = 1
     output:
         out_best_tree_all = RAXML_DATA_DIR / "Tree_all.raxml.bestTree",
