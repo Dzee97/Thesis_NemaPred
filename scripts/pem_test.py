@@ -9,12 +9,10 @@ import pandas as pd
 import skbio
 from common import parse_config
 from joblib import parallel_backend
-from optuna.distributions import FloatDistribution
+from optuna.distributions import CategoricalDistribution, FloatDistribution
 from optuna.exceptions import ExperimentalWarning
 from optuna_integration import OptunaSearchCV
-from scipy.stats import loguniform, uniform
-from sklearn.base import BaseEstimator, TransformerMixin
-from sklearn.callback import ProgressBar
+from sklearn.base import BaseEstimator, TransformerMixin, clone
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
@@ -23,7 +21,7 @@ from sklearn.metrics import (
     confusion_matrix,
     f1_score,
 )
-from sklearn.model_selection import RandomizedSearchCV, RepeatedStratifiedKFold
+from sklearn.model_selection import LeaveOneOut
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelEncoder
 from tqdm.auto import tqdm
@@ -34,14 +32,7 @@ class Config:
     input_tree: Path
     input_trait_data: Path
     trait_column: str
-    k_folds: int
-    repeats: int
-    sweep_points: int
-    steepness: float
-    regularization_strength: float
-    l1_ratio: float
-    train_epochs: int
-    learning_rate: float
+    n_trials: int
     seed: int
     output_sweep: Path
     output_predictions: Path
@@ -116,6 +107,26 @@ class PEMTransformer(BaseEstimator, TransformerMixin):
         return (X_centered @ self.projection_matrix_).astype(np.float32)
 
 
+def loo_neg_log_loss(estimator, X: np.ndarray, y: np.ndarray) -> float:
+    """Negative log loss, even when a LOO fold contains just one label.
+
+    If a held-out label is absent from training, assign it probability zero
+    before clipping; the associated large penalty is unavoidable in that fold.
+    """
+    probs = estimator.predict_proba(X)
+    classes = estimator.named_steps["clf"].classes_
+    class_index = {int(label): i for i, label in enumerate(classes)}
+
+    true_probs = np.array(
+        [
+            probs[i, class_index[int(label)]] if int(label) in class_index else 0.0
+            for i, label in enumerate(y)
+        ],
+        dtype=float,
+    )
+    return float(np.mean(np.log(np.clip(true_probs, 1e-15, 1.0))))
+
+
 def main() -> None:
     snakemake = globals().get("snakemake", None)
     cfg = parse_config(Config, snakemake)
@@ -134,27 +145,33 @@ def main() -> None:
     le = LabelEncoder()
     y = np.asarray(le.fit_transform(trait_values))
 
+    class_counts = np.bincount(y)
+    if len(class_counts) < 2 or (len(class_counts) == 2 and np.min(class_counts) == 1):
+        raise ValueError(
+            "LOO requires at least two training classes in every fold. "
+            "This trait has fewer than two classes, or a binary singleton class."
+        )
+
     influence, branch_lengths = create_influence_matrix(tree, taxa)
 
-    # Set up Repeated Stratified K-Fold CV
-    cv = RepeatedStratifiedKFold(n_splits=cfg.k_folds, n_repeats=cfg.repeats, random_state=cfg.seed)
+    # Hold out one genus at a time for CV.
+    cv = LeaveOneOut()
 
     param_distributions = {
         "pem__steepness": FloatDistribution(0.0, 0.9),
         "clf__C": FloatDistribution(1e-4, 1e4, log=True),
-        "clf__l1_ratio": FloatDistribution(0.3, 0.7),
+        "clf__l1_ratio": FloatDistribution(0.1, 0.9),
+        "clf__class_weight": CategoricalDistribution([None, "balanced"]),
     }
 
-    n_iter = max(cfg.sweep_points, 60)
+    n_trials = max(cfg.n_trials, 60)
 
-    print(f"Running RandomizedSearchCV ({n_iter} iterations)...")
     pipe = Pipeline(
         [
             ("pem", PEMTransformer(branch_lengths=branch_lengths)),
             (
                 "clf",
                 LogisticRegression(
-                    penalty="elasticnet",
                     solver="saga",
                     max_iter=2000,
                     random_state=cfg.seed,
@@ -163,7 +180,7 @@ def main() -> None:
         ]
     )
 
-    pbar = tqdm(total=n_iter, desc="Optuna Trials")
+    pbar = tqdm(total=n_trials, desc="Optuna Trials")
 
     def tqdm_callback(study, trial):
         pbar.update(1)
@@ -176,14 +193,15 @@ def main() -> None:
         warnings.filterwarnings("ignore", category=FutureWarning)
         warnings.filterwarnings("ignore", category=ExperimentalWarning)
         warnings.filterwarnings("ignore", category=ConvergenceWarning)
+        warnings.filterwarnings("ignore", category=UserWarning)
 
         search = OptunaSearchCV(
             estimator=pipe,
             param_distributions=param_distributions,
-            n_trials=n_iter,
+            n_trials=n_trials,
             cv=cv,
-            scoring="accuracy",
-            n_jobs=-1,
+            scoring=loo_neg_log_loss,
+            n_jobs=1,
             random_state=cfg.seed,
             refit=True,
             return_train_score=True,
@@ -193,7 +211,7 @@ def main() -> None:
 
         search.fit(influence, y)
 
-    print(f"Best CV Loss: {search.best_score_:.3f}")
+    print(f"Best CV Log Loss: {-search.best_score_:.3f}")
     print(f"Best Hyperparameters: {search.best_params_}")
 
     # 1. Save full hyperparameter sweep results
@@ -201,46 +219,28 @@ def main() -> None:
     cv_results_df = pd.DataFrame(search.cv_results_)
     cv_results_df.to_csv(cfg.output_sweep, index=False)
 
-    # 2. Collect out-of-fold predictions across all repeats using the best hyperparameters
+    # 2. Collect one out-of-fold prediction per genus using the best hyperparameters
     best_params = search.best_params_
-    best_pipe = Pipeline(
-        [
-            (
-                "pem",
-                PEMTransformer(
-                    branch_lengths=branch_lengths,
-                    steepness=best_params["pem__steepness"],
-                ),
-            ),
-            (
-                "clf",
-                LogisticRegression(
-                    solver="saga",
-                    C=best_params["clf__C"],
-                    l1_ratio=best_params["clf__l1_ratio"],
-                    max_iter=2000,
-                    random_state=cfg.seed,
-                ),
-            ),
-        ]
-    )
+    best_pipe = clone(search.best_estimator_)
 
     oof_records = []
     for split_idx, (train_idx, test_idx) in enumerate(cv.split(influence, y)):
-        repeat_idx = split_idx // cfg.k_folds
-        fold_idx = split_idx % cfg.k_folds
-
         best_pipe.fit(influence[train_idx], y[train_idx])
         preds = best_pipe.predict(influence[test_idx])
-        probs = best_pipe.predict_proba(influence[test_idx])
+
+        # In LOO, the held-out genus may be the only member of a class.
+        # Align the model's probability columns with the global label encoder.
+        probs = np.zeros((len(test_idx), len(le.classes_)), dtype=float)
+        fitted_classes = best_pipe.named_steps["clf"].classes_
+        probs[:, fitted_classes] = best_pipe.predict_proba(influence[test_idx])
 
         for i, idx in enumerate(test_idx):
             record = {
                 "taxon": taxa[idx],
-                "repeat": repeat_idx,
-                "fold": fold_idx,
-                "true_label": le.inverse_transform([y[idx]]),
-                "predicted_label": le.inverse_transform([preds[i]]),
+                "loo_fold": split_idx,
+                "true_label": le.inverse_transform([y[idx]])[0],
+                "predicted_label": le.inverse_transform([preds[i]])[0],
+                "class_seen_in_training": bool(y[idx] in fitted_classes),
                 "true_encoded": int(y[idx]),
                 "pred_encoded": int(preds[i]),
             }
@@ -253,6 +253,8 @@ def main() -> None:
     predictions_df.to_csv(cfg.output_predictions, index=False)
 
     # 3. Save summary metrics
+    true_probs = np.array([record[f"prob_{record['true_label']}"] for record in oof_records])
+    overall_logloss = float(-np.log(np.clip(true_probs, 1e-15, 1.0)).mean())
     overall_acc = accuracy_score(predictions_df["true_encoded"], predictions_df["pred_encoded"])
     overall_f1 = f1_score(
         predictions_df["true_encoded"],
@@ -266,13 +268,15 @@ def main() -> None:
             {
                 "trait": cfg.trait_column,
                 "n_taxa": len(taxa),
-                "k_folds": cfg.k_folds,
-                "repeats": cfg.repeats,
-                "n_iter": n_iter,
+                "cv": "LeaveOneOut",
+                "n_trials": n_trials,
                 "best_steepness": best_params["pem__steepness"],
                 "best_C": best_params["clf__C"],
                 "best_l1_ratio": best_params["clf__l1_ratio"],
-                "best_cv_accuracy": search.best_score_,
+                "best_class_weight": best_params["clf__class_weight"],
+                "best_cv_neg_log_loss": search.best_score_,
+                "best_cv_log_loss": -search.best_score_,
+                "oof_log_loss": overall_logloss,
                 "oof_accuracy": overall_acc,
                 "oof_weighted_f1": overall_f1,
             }

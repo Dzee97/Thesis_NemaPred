@@ -268,23 +268,51 @@ rule run_pem_prototype:
         input_tree = RAXML_DATA_DIR / "Tree_all.raxml.bestTree",
         input_trait_data = PROCESSED_DATA_DIR / "Trait_data.csv"
     params:
-        trait_column = "trophic_group",
-        k_folds = 5,
-        repeats = 10,
-        sweep_points = 500,
-        steepness = 0.6,
-        regularization_strength = 0.001,
-        l1_ratio = 0.2,
-        train_epochs = 500,
-        learning_rate = 0.05,
+        trait_column = "body_shape",
+        n_trials = 500,
         seed = SEED
     output:
         output_sweep = PEM_DATA_DIR / "trophic_group_sweep.csv",
         output_predictions = PEM_DATA_DIR / "trophic_group_predictions.csv",
-        output_summary = PEM_DATA_DIR / "trophic_group_summary.txt",
+        output_summary = PEM_DATA_DIR / "trophic_group_summary.csv",
         output_plot = PEM_DATA_DIR / "trophic_group_results.png"
     script:
         "scripts/pem_test.py"
+
+rule run_pem_nested_loo:
+    input:
+        input_tree = RAXML_DATA_DIR / "Tree_all.raxml.bestTree",
+        input_trait_data = PROCESSED_DATA_DIR / "Trait_data.csv"
+    params:
+        trait_column = "all",
+        k_folds = 5,
+        repeats = 5,
+        n_trials = 100,
+        seed = SEED
+    output:
+        output_sweep = PEM_DATA_DIR / "nested_loo_trials.csv",
+        output_predictions = PEM_DATA_DIR / "nested_loo_predictions.csv",
+        output_summary = PEM_DATA_DIR / "nested_loo_summary.csv",
+        output_plot = PEM_DATA_DIR / "nested_loo_results.png"
+    script:
+        "scripts/pem_nested_loo.py"
+
+rule run_pem_nested_logloss:
+    input:
+        input_tree = RAXML_DATA_DIR / "Tree_all.raxml.bestTree",
+        input_trait_data = PROCESSED_DATA_DIR / "Trait_data.csv"
+    params:
+        trait_column = "trophic_group",
+        n_trials = 100,
+        seed = SEED
+    threads: 64
+    output:
+        output_sweep = PEM_DATA_DIR / "nested_trials.csv",
+        output_predictions = PEM_DATA_DIR / "nested_predictions.csv",
+        output_summary = PEM_DATA_DIR / "nested_summary.csv",
+        output_plot = PEM_DATA_DIR / "nested_results.png"
+    script:
+        "scripts/pem_nested_logloss_parallel.py"
 
 
 # OLD METHOD
