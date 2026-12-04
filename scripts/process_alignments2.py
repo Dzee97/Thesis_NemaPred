@@ -601,10 +601,8 @@ def main() -> None:
     )
 
     # Calculate silhouette scores at the family level, and mark outliers
-    family_size = (
-        pivot_df.groupby(["worms_family", "dist_outlier"]).worms_family.transform("size").to_numpy()
-    )
-    family_mask = ~pivot_df.dist_outlier.to_numpy() & (family_size > 2)
+    family_size = pivot_df.groupby(["worms_family", "dist_outlier"]).worms_family.transform("size")
+    family_mask = (~pivot_df.dist_outlier & (family_size > 2)).to_numpy()
     family_col = pivot_df[family_mask].worms_family.to_numpy()
     pivot_df.loc[family_mask, "sil_family"] = np.asarray(
         silhouette_samples(
@@ -617,16 +615,19 @@ def main() -> None:
         pivot_df.sil_family
         < pivot_df.groupby("worms_genus").sil_family.transform("median") - cfg.family_outlier_margin
     )
+    genus_size = pivot_df.groupby(["worms_genus", "dist_outlier"]).worms_genus.transform("size")
+    genus_mask = ~pivot_df.dist_outlier & (genus_size < 3)
+    pivot_df.loc[genus_mask, "family_outlier"] = (
+        pivot_df.sil_family
+        < pivot_df.groupby("worms_family").sil_family.transform("median")
+        - cfg.family_outlier_margin
+    )[genus_mask].to_numpy()
 
     # Calculate silhouette scores at the genus level, and mark outliers
-    genus_size = (
-        pivot_df.groupby(["worms_genus", "dist_outlier", "family_outlier"])
-        .worms_genus.transform("size")
-        .to_numpy()
-    )
-    genus_mask = (
-        ~pivot_df.dist_outlier.to_numpy() & ~pivot_df.family_outlier.to_numpy() & (genus_size > 2)
-    )
+    genus_size = pivot_df.groupby(
+        ["worms_genus", "dist_outlier", "family_outlier"]
+    ).worms_genus.transform("size")
+    genus_mask = (~pivot_df.dist_outlier & ~pivot_df.family_outlier & (genus_size > 2)).to_numpy()
     genus_col = pivot_df[genus_mask].worms_genus.to_numpy()
     pivot_df.loc[genus_mask, "sil_genus"] = np.asarray(
         silhouette_samples(
@@ -635,30 +636,111 @@ def main() -> None:
             metric="precomputed",
         )
     )
-    # pivot_df["genus_outlier"] = (
-    #    pivot_df.sil_genus
-    #    < pivot_df.groupby("worms_genus").sil_genus.transform("median") - cfg.genus_outlier_margin
-    # )
-    pivot_df["outlier"] = (
-        pivot_df.dist_outlier | pivot_df.family_outlier
-        #| pivot_df.genus_outlier
+    pivot_df["genus_outlier"] = (
+        pivot_df.sil_genus
+        < pivot_df.groupby("worms_genus").sil_genus.transform("median") - cfg.genus_outlier_margin
     )
+    pivot_df["outlier"] = pivot_df.dist_outlier | pivot_df.family_outlier | pivot_df.genus_outlier
 
-    # Aggregate a weighted representative score based on info coverage and genus/family silhouette
     pivot_df["rep_score"] = (
         (pivot_df.ref_info_fraction * cfg.rep_score_ref_weight)
         + (pivot_df.otu_18s_info_fraction * cfg.rep_score_otu_weight)
         + (pivot_df.sil_genus.fillna(pivot_df.sil_family).fillna(0) * cfg.rep_score_sil_weight)
     )
-    pivot_df.loc[
-        pivot_df.outlier | ~pivot_df.trait_family | (~pivot_df.trait_genus & (genus_size < 3)),
-        "rep_score",
-    ] = np.nan
+
+    pivot_df["context_record"] = (
+        ~pivot_df.outlier
+        & pivot_df.trait_family
+        & ~pivot_df.trait_genus
+        & (pivot_df.ref_info_fraction > 0.45)
+        & (
+            pivot_df.index
+            == pivot_df.groupby(["worms_genus", "outlier"]).rep_score.transform("idxmax")
+        )
+        & genus_size
+    )
+
+    pivot_df["high_ref_info"] = (
+        ~pivot_df.outlier & pivot_df.trait_genus
+        # & (
+        #    (
+        #        pivot_df.trait_genus
+        #        & (
+        #            (pivot_df.ref_info_fraction > 0.45)
+        #            | (
+        #                pivot_df.ref_info_fraction
+        #                > pivot_df.groupby(["worms_genus", "outlier"]).ref_info_fraction.transform(
+        #                    "max"
+        #                )
+        #                - 0.1
+        #            )
+        #        )
+        #    )
+        #    | ~pivot_df.trait_genus & (pivot_df.ref_info_fraction > 0.45)
+        # )
+    )
+
+    keep = pivot_df.high_ref_info.to_numpy()
+    consumed = np.zeros(keep.shape[0], dtype=int)
+    consumed[keep] = 1
+    closest_genus = np.full(keep.shape[0], None, dtype=object)
+    while True:
+        p_dist_keep = p_dist[np.ix_(keep, keep)]
+        np.fill_diagonal(p_dist_keep, np.nan)
+        first_closest_idx = np.nanargmin(p_dist_keep, axis=0)
+        first_closest_dist = np.nanmin(p_dist_keep, axis=0)
+        np.put_along_axis(
+            p_dist_keep, first_closest_idx[None, :], first_closest_dist + 0.01, axis=0
+        )
+        second_closest_idx = np.nanargmin(p_dist_keep, axis=0)
+
+        genus_col = pivot_df[keep].worms_genus.to_numpy()
+        rep_score_col = pivot_df[keep].rep_score.to_numpy()
+
+        absorbed_by = np.full(p_dist_keep.shape[0], -1, dtype=int)
+        for closest_idx in [second_closest_idx, first_closest_idx]:
+            closest_genus_match = genus_col == genus_col[closest_idx]
+            closest_rep_score = rep_score_col[closest_idx]
+
+            discard = closest_genus_match & (closest_rep_score > rep_score_col)
+            absorbed_by[discard] = closest_idx[discard]
+
+            discard_closest = closest_genus_match & (closest_rep_score < rep_score_col)
+            discard_closest_idx = closest_idx[discard_closest]
+            absorbed_by[discard_closest_idx] = np.flatnonzero(discard_closest)
+
+        discard = absorbed_by != -1
+
+        if not np.any(discard):
+            break
+
+        keep_consumed = consumed[keep]
+        for idx, add in zip(absorbed_by[discard], keep_consumed[discard]):
+            keep_consumed[idx] += add
+        keep_consumed[discard] = 0
+        closest_genus[keep] = genus_col[closest_idx]
+        consumed[keep] = keep_consumed
+        keep[keep] = ~discard
+
+    pivot_df["consumed"] = consumed
+    pivot_df["closest_genus"] = closest_genus
+    pivot_df["genus_rep"] = keep | pivot_df.context_record.to_numpy()
+
+    # Aggregate a weighted representative score based on info coverage and genus/family silhouette
+    # pivot_df["rep_score"] = (
+    #    (pivot_df.ref_info_fraction * cfg.rep_score_ref_weight)
+    #    + (pivot_df.otu_18s_info_fraction * cfg.rep_score_otu_weight)
+    #    + (pivot_df.sil_genus.fillna(pivot_df.sil_family).fillna(0) * cfg.rep_score_sil_weight)
+    # )
+    # pivot_df.loc[
+    #    pivot_df.outlier | ~pivot_df.trait_family | (~pivot_df.trait_genus & (genus_size < 3)),
+    #    "rep_score",
+    # ] = np.nan
 
     # Choose a single representative sequence per genus
-    pivot_df["genus_rep"] = pivot_df.index == pivot_df.groupby("worms_genus").rep_score.transform(
-        "idxmax"
-    )
+    # pivot_df["genus_rep"] = pivot_df.index == pivot_df.groupby("worms_genus").rep_score.transform(
+    #    "idxmax"
+    # )
 
     # Save genus representatives metadata
     pivot_df.to_csv(cfg.output_metadata_all, index=False)
@@ -674,13 +756,13 @@ def main() -> None:
     out_seq_records = [skbio.DNA(row) for row in msa_out]
 
     with open(cfg.output_fasta_all, "w") as f:
-        f.writelines(f">{name}\n{seq}\n" for name, seq in zip(rep_df.worms_genus, rep_seq_records))
+        f.writelines(f">{name}\n{seq}\n" for name, seq in zip(rep_df.name, rep_seq_records))
         f.writelines(f">{name}\n{seq}\n" for name, seq in zip(msa_ids_out_18s, out_seq_records))
 
     with open(cfg.output_fasta_18s, "w") as f:
         f.writelines(
             f">{name}\n{seq[: gene_start_idx[0]]}\n"
-            for name, seq in zip(rep_df.worms_genus, rep_seq_records)
+            for name, seq in zip(rep_df.name, rep_seq_records)
         )
         f.writelines(
             f">{name}\n{seq[: gene_start_idx[0]]}\n"
@@ -714,7 +796,8 @@ def main() -> None:
             f.writelines(f">{name}\n{seq}\n" for name, seq in zip(genus_df.name, genus_seq_records))
 
     # Report number of surviving genera
-    print(f"\nNum Surviving Genera: {rep_df.worms_genus.nunique()}")
+    print(f"\nNum Surviving Records: {len(rep_df)}")
+    print(f"Num Surviving Genera: {rep_df.worms_genus.nunique()}")
     print(f"Of Which Trait Genera: {rep_df[rep_df.trait_genus].worms_genus.nunique()}")
 
 
