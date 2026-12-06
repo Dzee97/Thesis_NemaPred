@@ -34,6 +34,7 @@ class Config:
     entropy_min_genera: int
 
     min_otu_info_fraction: float
+    min_ref_info_fraction: float
 
     dist_outlier_min: float
     dist_outlier_margin: float
@@ -44,6 +45,10 @@ class Config:
     rep_score_ref_weight: float
     rep_score_otu_weight: float
     rep_score_sil_weight: float
+
+    context_ref_info_fraction: float
+
+    closest_dist_margin: float
 
     output_fasta_all: Path
     output_fasta_18s: Path
@@ -534,13 +539,18 @@ def main() -> None:
 
     # Calculate the coverage profiles for the reference and otu alignments
     print("\nCalcualting Coverage Profiles...")
-    coverage_ref = np.sum(nondegen_mask, axis=0) / nondegen_mask.shape[0]
-    coverage_otu_18s, coverage_otu_coi = np.zeros_like(coverage_ref), np.zeros_like(coverage_ref)
-    coverage_otu_18s[: gene_start_idx[0]] = (
-        np.sum(np.isin(msa_otu_18s, [ord(b) for b in bases]), axis=0) / msa_otu_18s.shape[0]
+    coverage_ref = np.mean(
+        np.vstack(
+            [np.mean(arr, axis=0) for arr in np.split(nondegen_mask, genus_start_idx, axis=0)]
+        ),
+        axis=0,
     )
-    coverage_otu_coi[gene_start_idx[1] :] = (
-        np.sum(np.isin(msa_otu_coi, [ord(b) for b in bases]), axis=0) / msa_otu_coi.shape[0]
+    coverage_otu_18s, coverage_otu_coi = np.zeros_like(coverage_ref), np.zeros_like(coverage_ref)
+    coverage_otu_18s[: gene_start_idx[0]] = np.mean(
+        np.isin(msa_otu_18s, [ord(b) for b in bases]), axis=0
+    )
+    coverage_otu_coi[gene_start_idx[1] :] = np.mean(
+        np.isin(msa_otu_coi, [ord(b) for b in bases]), axis=0
     )
 
     # Plot column coverage and genus gainratio
@@ -567,25 +577,28 @@ def main() -> None:
     pivot_df["otu_18s_info_fraction"] = np.sum(msa_info * coverage_otu_18s, axis=1) / otu_18s_info
     pivot_df["otu_coi_info_fraction"] = np.sum(msa_info * coverage_otu_coi, axis=1) / otu_coi_info
 
-    # Genus representative records should have high information overlap with the 18S OTU region
-    high_otu_18s_info = pivot_df.otu_18s_info_fraction > 0.6
-    pivot_df = pivot_df[high_otu_18s_info].reset_index(drop=True)
-    msa_joined = msa_joined[high_otu_18s_info]
-    nondegen_mask = nondegen_mask[high_otu_18s_info]
+    # Genus representative records should have a minimum information overlapglobally and with the 18S OTU region
+    high_info = (pivot_df.otu_18s_info_fraction > cfg.min_otu_info_fraction) & (
+        pivot_df.ref_info_fraction > cfg.min_ref_info_fraction
+    )
+    pivot_df = pivot_df[high_info].reset_index(drop=True)
+    msa_joined = msa_joined[high_info]
+    nondegen_mask = nondegen_mask[high_info]
 
-    # Caluclate p-distance on the 18S OTU region between all surviving references
-    print("\nCalculating 18S OTU Region Pairwise Proportion Distance...")
+    # Caluclate p-distance on the 18S region between all surviving references
+    print("\nCalculating 18S Region Pairwise Proportion Distance...")
     n_seq = msa_joined.shape[0]
     p_dist = np.zeros((n_seq, n_seq))
 
-    weighted_mask = nondegen_mask * coverage_otu_18s
-    denom_full = weighted_mask @ nondegen_mask.T
+    nondegen_mask_18s = nondegen_mask[:, : gene_start_idx[0]]
+    msa_joined_18s = msa_joined[:, : gene_start_idx[0]]
+    denom_full = nondegen_mask @ nondegen_mask.astype(float).T
 
     for i in tqdm(range(n_seq - 1)):
-        shared_nondegen = nondegen_mask[i] & nondegen_mask[i + 1 :]
-        mismatches = (msa_joined[i] != msa_joined[i + 1 :]) & shared_nondegen
+        shared_nondegen = nondegen_mask_18s[i] & nondegen_mask_18s[i + 1 :]
+        mismatches = (msa_joined_18s[i] != msa_joined_18s[i + 1 :]) & shared_nondegen
 
-        num = np.sum(mismatches * coverage_otu_18s, axis=1)
+        num = np.sum(mismatches, axis=1)
         den = denom_full[i, i + 1 :]
 
         with np.errstate(invalid="ignore"):
@@ -640,107 +653,104 @@ def main() -> None:
         pivot_df.sil_genus
         < pivot_df.groupby("worms_genus").sil_genus.transform("median") - cfg.genus_outlier_margin
     )
+
+    # Aggregate outlier flags
     pivot_df["outlier"] = pivot_df.dist_outlier | pivot_df.family_outlier | pivot_df.genus_outlier
 
+    # Calculate weighted representative scores
     pivot_df["rep_score"] = (
         (pivot_df.ref_info_fraction * cfg.rep_score_ref_weight)
         + (pivot_df.otu_18s_info_fraction * cfg.rep_score_otu_weight)
         + (pivot_df.sil_genus.fillna(pivot_df.sil_family).fillna(0) * cfg.rep_score_sil_weight)
     )
 
+    # Pick a single context record for each non trait genus in a trait family
     pivot_df["context_record"] = (
         ~pivot_df.outlier
         & pivot_df.trait_family
         & ~pivot_df.trait_genus
-        & (pivot_df.ref_info_fraction > 0.45)
+        & (pivot_df.ref_info_fraction > cfg.context_ref_info_fraction)
         & (
             pivot_df.index
             == pivot_df.groupby(["worms_genus", "outlier"]).rep_score.transform("idxmax")
         )
-        & genus_size
     )
 
-    pivot_df["high_ref_info"] = (
-        ~pivot_df.outlier & pivot_df.trait_genus
-        # & (
-        #    (
-        #        pivot_df.trait_genus
-        #        & (
-        #            (pivot_df.ref_info_fraction > 0.45)
-        #            | (
-        #                pivot_df.ref_info_fraction
-        #                > pivot_df.groupby(["worms_genus", "outlier"]).ref_info_fraction.transform(
-        #                    "max"
-        #                )
-        #                - 0.1
-        #            )
-        #        )
-        #    )
-        #    | ~pivot_df.trait_genus & (pivot_df.ref_info_fraction > 0.45)
-        # )
-    )
+    # Records used as simulated OTU queries
+    pivot_df["trait_query"] = ~pivot_df.outlier & pivot_df.trait_genus
 
-    keep = pivot_df.high_ref_info.to_numpy()
+    # Iteratively remove records which are closest to same genus records
+    trait_query_col = pivot_df.trait_query.to_numpy()
+    keep = trait_query_col.copy()
+    genus_col = pivot_df.worms_genus.to_numpy()
+    rep_score_col = pivot_df.rep_score.to_numpy()
+
     consumed = np.zeros(keep.shape[0], dtype=int)
     consumed[keep] = 1
-    closest_genus = np.full(keep.shape[0], None, dtype=object)
     while True:
         p_dist_keep = p_dist[np.ix_(keep, keep)]
-        np.fill_diagonal(p_dist_keep, np.nan)
-        first_closest_idx = np.nanargmin(p_dist_keep, axis=0)
-        first_closest_dist = np.nanmin(p_dist_keep, axis=0)
-        np.put_along_axis(
-            p_dist_keep, first_closest_idx[None, :], first_closest_dist + 0.01, axis=0
-        )
-        second_closest_idx = np.nanargmin(p_dist_keep, axis=0)
+        np.fill_diagonal(p_dist_keep, np.inf)
 
-        genus_col = pivot_df[keep].worms_genus.to_numpy()
-        rep_score_col = pivot_df[keep].rep_score.to_numpy()
+        genus_keep = genus_col[keep]
+        rep_score_keep = rep_score_col[keep]
+
+        argsort = np.argsort(p_dist_keep, axis=1)
+        genus_match = genus_keep[argsort] == genus_keep[:, None]
+
+        sort = np.take_along_axis(p_dist_keep, argsort, axis=1)
+        close = (sort - sort[:, [0]]) < cfg.closest_dist_margin
+
+        close_genus_match = close & genus_match
+        sort_rep_score = rep_score_keep[argsort]
+        sort_rep_score[~close_genus_match] = -np.inf
+
+        candidate_idx = np.take_along_axis(
+            argsort, np.argmax(sort_rep_score, axis=1, keepdims=True), axis=1
+        ).flatten()
+        valid_candidate = np.any(close_genus_match, axis=1)
 
         absorbed_by = np.full(p_dist_keep.shape[0], -1, dtype=int)
-        for closest_idx in [second_closest_idx, first_closest_idx]:
-            closest_genus_match = genus_col == genus_col[closest_idx]
-            closest_rep_score = rep_score_col[closest_idx]
 
-            discard = closest_genus_match & (closest_rep_score > rep_score_col)
-            absorbed_by[discard] = closest_idx[discard]
+        discard_self = valid_candidate & (rep_score_keep[candidate_idx] > rep_score_keep)
+        absorbed_by[discard_self] = candidate_idx[discard_self]
 
-            discard_closest = closest_genus_match & (closest_rep_score < rep_score_col)
-            discard_closest_idx = closest_idx[discard_closest]
-            absorbed_by[discard_closest_idx] = np.flatnonzero(discard_closest)
+        discard_other = valid_candidate & (rep_score_keep[candidate_idx] < rep_score_keep)
+        discard_idx = candidate_idx[discard_other]
+        absorbed_by[discard_idx] = np.flatnonzero(discard_other)
+
+        if np.all(absorbed_by == -1):
+            break
+
+        while True:
+            absorb_mask = absorbed_by != -1
+            absorbed_by_absorbed = absorbed_by[absorbed_by[absorb_mask]]
+            next_absorb_mask = absorbed_by_absorbed != -1
+            if np.all(~next_absorb_mask):
+                break
+
+            absorb_mask[absorb_mask] = next_absorb_mask
+            absorbed_by[absorb_mask] = absorbed_by_absorbed[next_absorb_mask]
 
         discard = absorbed_by != -1
 
-        if not np.any(discard):
-            break
-
         keep_consumed = consumed[keep]
-        for idx, add in zip(absorbed_by[discard], keep_consumed[discard]):
-            keep_consumed[idx] += add
+        for idx in np.flatnonzero(discard):
+            target = absorbed_by[idx]
+            while absorbed_by[target] != -1:
+                target = absorbed_by[target]
+
+            keep_consumed[target] += keep_consumed[idx]
+
         keep_consumed[discard] = 0
-        closest_genus[keep] = genus_col[closest_idx]
         consumed[keep] = keep_consumed
+
         keep[keep] = ~discard
 
-    pivot_df["consumed"] = consumed
-    pivot_df["closest_genus"] = closest_genus
-    pivot_df["genus_rep"] = keep | pivot_df.context_record.to_numpy()
+    # Save the number of consumed same genus records
+    pivot_df.loc[trait_query_col, "consumed"] = consumed[trait_query_col]
 
-    # Aggregate a weighted representative score based on info coverage and genus/family silhouette
-    # pivot_df["rep_score"] = (
-    #    (pivot_df.ref_info_fraction * cfg.rep_score_ref_weight)
-    #    + (pivot_df.otu_18s_info_fraction * cfg.rep_score_otu_weight)
-    #    + (pivot_df.sil_genus.fillna(pivot_df.sil_family).fillna(0) * cfg.rep_score_sil_weight)
-    # )
-    # pivot_df.loc[
-    #    pivot_df.outlier | ~pivot_df.trait_family | (~pivot_df.trait_genus & (genus_size < 3)),
-    #    "rep_score",
-    # ] = np.nan
-
-    # Choose a single representative sequence per genus
-    # pivot_df["genus_rep"] = pivot_df.index == pivot_df.groupby("worms_genus").rep_score.transform(
-    #    "idxmax"
-    # )
+    # Genus representatives either survived iterative removal or are context records
+    pivot_df["genus_rep"] = keep | pivot_df.context_record
 
     # Save genus representatives metadata
     pivot_df.to_csv(cfg.output_metadata_all, index=False)
@@ -786,8 +796,7 @@ def main() -> None:
     querydir = Path(cfg.output_querydir)
     querydir.mkdir(exist_ok=True)
 
-    for genus in rep_df[rep_df.trait_genus].worms_genus.unique():
-        genus_df = pivot_df[(pivot_df.worms_genus == genus) & ~pivot_df.outlier]
+    for genus, genus_df in pivot_df[pivot_df.trait_query].groupby("worms_genus"):
         msa_genus = msa_joined[genus_df.index.to_numpy()].copy()
         msa_genus[:, coverage_otu_18s == 0] = ord("-")
         genus_seq_records = [skbio.DNA(row) for row in msa_genus]

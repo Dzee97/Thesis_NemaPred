@@ -206,13 +206,16 @@ rule process_alignments:
         entropy_min_seqs = 3,
         entropy_min_genera = 5,
         min_otu_info_fraction = 0.6,
+        min_ref_info_fraction = 0.2,
         dist_outlier_min = 0.9,
         dist_outlier_margin = 0.5,
         family_outlier_margin = 0.5,
         genus_outlier_margin = 0.5,
         rep_score_ref_weight = 1.0,
         rep_score_otu_weight = 0.5,
-        rep_score_sil_weight = 0.5
+        rep_score_sil_weight = 0.5,
+        context_ref_info_fraction = 0.5,
+        closest_dist_margin = 0.01
     output:
         output_fasta_all = PROCESSED_DATA_DIR / "Filtered_alignment.fasta",
         output_fasta_18s = PROCESSED_DATA_DIR / "Filtered_alignment_18S.fasta",
@@ -249,9 +252,9 @@ rule create_tree:
         raxml_dir = RAXML_DATA_DIR,
         prefix_all = RAXML_DATA_DIR  / "Tree_all",
         prefix_18s = RAXML_DATA_DIR / "Tree_18S",
-        pars_trees = 20,
-        rand_trees = 20,
-        bs_trees = 1
+        pars_trees = 500,
+        rand_trees = 500,
+        bs_trees = 1000
     output:
         out_best_tree_all = RAXML_DATA_DIR / "Tree_all.raxml.bestTree",
         out_best_tree_18s = RAXML_DATA_DIR / "Tree_18S.raxml.bestTree"
